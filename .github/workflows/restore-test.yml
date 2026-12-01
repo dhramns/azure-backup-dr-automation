@@ -1,0 +1,67 @@
+# Monthly proof that backups restore. Skips cleanly until the repo variables are set.
+#
+# Repository variables:  VAULT_NAME, VAULT_RESOURCE_GROUP, RESTORE_TEST_RESOURCE_GROUP,
+#                        STAGING_STORAGE_ACCOUNT, RESTORE_TEST_VMS (JSON list, e.g. ["vm-web01","vm-sql01"])
+# Repository secrets:    AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (OIDC federated credential)
+name: restore-test
+
+on:
+  schedule:
+    - cron: '0 6 1 * *' # 06:00 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      what_if:
+        description: Dry run (no restore)
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  restore:
+    if: vars.VAULT_NAME != ''
+    runs-on: ubuntu-latest
+    environment: dr-test
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: ${{ fromJSON(vars.RESTORE_TEST_VMS || '["not-configured"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      - name: Restore ${{ matrix.vm }}
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: latest
+          inlineScript: |
+            $params = @{
+              VaultName                 = '${{ vars.VAULT_NAME }}'
+              VaultResourceGroup        = '${{ vars.VAULT_RESOURCE_GROUP }}'
+              VmName                    = '${{ matrix.vm }}'
+              TargetResourceGroup       = '${{ vars.RESTORE_TEST_RESOURCE_GROUP }}'
+              StagingStorageAccountName = '${{ vars.STAGING_STORAGE_ACCOUNT }}'
+              ReportPath                = './restore-${{ matrix.vm }}.md'
+            }
+            $whatIf = '${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.what_if }}' -eq 'true'
+            ./scripts/Test-VmRestore.ps1 @params -WhatIf:$whatIf
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "restore-${{ matrix.vm }}.md" ]; then cat "restore-${{ matrix.vm }}.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: restore-report-${{ matrix.vm }}
+          path: restore-${{ matrix.vm }}.md
+          if-no-files-found: ignore
